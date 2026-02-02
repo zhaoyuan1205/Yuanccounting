@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
@@ -16,11 +17,22 @@ class MyAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "MyAccessibilityService"
         private const val WECHAT_PACKAGE = "com.tencent.mm"
+
+        // 主动扫描参数（钱迹同款思路）
+        private const val SCAN_INTERVAL = 300L
+        private const val MAX_SCAN_COUNT = 8
         private const val DEBOUNCE_TIME = 3000L
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scanHandlerThread = HandlerThread("AccessibilityScan").apply {
+        start()
+    }
+    private val scanHandler = Handler(scanHandlerThread.looper)
+
+    private var scanning = false
+    private var scanCount = 0
     private var lastTriggerTime = 0L
-    private val handler = Handler(Looper.getMainLooper())
 
     // ================= 生命周期 =================
 
@@ -28,6 +40,12 @@ class MyAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         Log.d(TAG, "无障碍服务已连接")
         startKeepAliveService()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scanHandlerThread.quitSafely()
+        Log.d(TAG, "无障碍服务已销毁")
     }
 
     private fun startKeepAliveService() {
@@ -39,89 +57,117 @@ class MyAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ================= 事件入口 =================
-
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
-        if (event.packageName?.toString() != WECHAT_PACKAGE) return
-
-        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            event.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-        ) return
-
-        val now = System.currentTimeMillis()
-        if (now - lastTriggerTime < DEBOUNCE_TIME) return
-
-        val root = rootInActiveWindow ?: return
-
-        try {
-            val result = detectWeChatPay(root)
-            if (result != null) {
-                lastTriggerTime = now
-                Log.d(TAG, "✓ 检测到微信支付成功：$result")
-                showToast("检测到微信支付成功：￥${result.amount}")
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "处理微信支付页面异常", e)
-        }
-    }
-
     override fun onInterrupt() {
         Log.d(TAG, "无障碍服务被中断")
     }
 
-    // ================= 核心检测逻辑 =================
+    // ================= 事件入口（只做触发） =================
 
-    private fun detectWeChatPay(root: AccessibilityNodeInfo): PayResult? {
-        val texts = mutableListOf<String>()
-        collectTexts(root, texts)
-        var flag: Boolean = false
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
 
-        // 1. 支付成功语义
-        if (texts.containsAny("支付成功", "已完成支付")) flag=true
+        // 快速检查，避免不必要的处理
+        val packageName = event.packageName?.toString()
+        if (packageName != WECHAT_PACKAGE) return
 
-        // 2. 排除场景
-        if (texts.containsAny("红包", "收款", "退款")) flag=true
-
-        // 3. 页面完成态
-        if (texts.containsAny("确认支付", "立即支付", "支付中")) flag=true
-//        if (hasInput(root)) flag=true
-
-        if (flag){
-            Log.d(TAG, "准备显示悬浮窗")
-            // 确保在主线程中调用
-            handler.post {
-                BottomOverlay.show(applicationContext)
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                // 测试日志：进入微信窗口
+                val className = event.className?.toString() ?: "未知"
+                Log.d(TAG, "📱 进入微信窗口: $className")
+                scheduleScan()
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                scheduleScan()
             }
         }
-
-        // 4. 主金额
-        val amount = extractMainAmount(texts) ?: return null
-
-        // 5. 交易方向
-        if (!texts.containsAny("付款给", "收款方")) return null
-
-        val merchant = extractMerchant(texts)
-
-        return PayResult(amount, merchant)
     }
 
-    // ================= 数据结构 =================
+    // ================= 主动扫描核心（关键） =================
 
-    data class PayResult(
-        val amount: String,
-        val merchant: String?
-    )
+    private fun scheduleScan() {
+        if (scanning) return
+
+        scanning = true
+        scanCount = 0
+
+        // 使用后台线程执行扫描，避免阻塞主线程
+        scanHandler.post(scanRunnable)
+    }
+
+    private val scanRunnable = object : Runnable {
+        override fun run() {
+            try {
+                // rootInActiveWindow 可能耗时，在后台线程执行
+                val root = rootInActiveWindow
+                if (root != null && root.packageName == WECHAT_PACKAGE) {
+                    detectWeChatPay(root)
+                    root.recycle() // 及时回收节点，避免内存泄漏
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "扫描异常", e)
+            }
+
+            scanCount++
+            if (scanCount < MAX_SCAN_COUNT) {
+                scanHandler.postDelayed(this, SCAN_INTERVAL)
+            } else {
+                scanning = false
+            }
+        }
+    }
+
+    // ================= 微信支付识别 =================
+
+    private fun detectWeChatPay(root: AccessibilityNodeInfo) {
+        val texts = mutableListOf<String>()
+        collectTexts(root, texts)
+
+        if (texts.isEmpty()) return
+
+        val isSuccess = texts.containsAny("支付成功", "已完成支付")
+        val isForbidden = texts.containsAny("红包", "收款", "退款")
+        val isProcessing = texts.containsAny("支付中", "确认支付", "立即支付")
+
+        if (!isSuccess || isForbidden || isProcessing) return
+
+        val amount = extractMainAmount(texts) ?: return
+        if (!texts.containsAny("付款给", "收款方")) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastTriggerTime < DEBOUNCE_TIME) return
+        lastTriggerTime = now
+
+        Log.d(TAG, "✓ 检测到微信支付成功，金额=$amount")
+
+        // UI 操作需要在主线程执行
+        mainHandler.post {
+            BottomOverlay.show(applicationContext)
+            Toast.makeText(
+                applicationContext,
+                "检测到微信支付成功：$amount",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     // ================= 工具方法 =================
 
     private fun collectTexts(node: AccessibilityNodeInfo?, out: MutableList<String>) {
         if (node == null) return
+
         node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let {
             out.add(it)
         }
-        for (i in 0 until node.childCount) {
-            collectTexts(node.getChild(i), out)
+
+        // 限制递归深度，避免过深的节点树导致性能问题
+        val childCount = node.childCount
+        if (childCount > 0 && childCount < 100) { // 限制子节点数量
+            for (i in 0 until childCount) {
+                val child = node.getChild(i)
+                collectTexts(child, out)
+                child?.recycle() // 及时回收子节点
+            }
         }
     }
 
@@ -131,29 +177,7 @@ class MyAccessibilityService : AccessibilityService() {
             ?.let { regex.find(it)?.value }
     }
 
-    private fun extractMerchant(texts: List<String>): String? {
-        val idx = texts.indexOfFirst {
-            it.contains("付款给") || it.contains("收款方")
-        }
-        return if (idx >= 0 && idx + 1 < texts.size) texts[idx + 1] else null
-    }
-
-    private fun hasInput(node: AccessibilityNodeInfo?): Boolean {
-        if (node == null) return false
-        if (node.className == "android.widget.EditText") return true
-        for (i in 0 until node.childCount) {
-            if (hasInput(node.getChild(i))) return true
-        }
-        return false
-    }
-
     private fun List<String>.containsAny(vararg keys: String): Boolean {
-        return keys.any { key -> this.any { it.contains(key) } }
-    }
-
-    private fun showToast(msg: String) {
-        handler.post {
-            Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
-        }
+        return keys.any { key -> any { it.contains(key) } }
     }
 }
